@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Customer Credential Manager (Cognito + API Gateway + Lambda), staff only
+
+Parameters:
+  AllowedEmails: {Type: String, Description: Comma separated staff emails}
+  SamlMetadata: {Type: String, Description: Google IdP metadata XML (deploy.sh fills this in)}
+  SamlEmailAttribute: {Type: String, Default: email, Description: SAML attribute that holds the email}
+  SesFromDomain: {Type: String, Default: "", Description: Domain verified in SES. Blank turns SES off}
+  ResourcePrefix: {Type: String, Default: cust, AllowedPattern: "[a-z][a-z0-9]{2,9}", Description: Starts the name of everything created for customers}
+  SiteName: {Type: String, Default: Customer Credential Manager, Description: Shown in the page header}
+
+Conditions:
+  HasSes: !Not [!Equals [!Ref SesFromDomain, ""]]
+
+Resources:
+  # ---- sign-in ----
+  Pool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Ref AWS::StackName
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+  PoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref Pool
+      Domain: !Sub "custsetup-${AWS::AccountId}"
+  GoogleIdp:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Properties:
+      UserPoolId: !Ref Pool
+      ProviderName: GoogleWorkspace
+      ProviderType: SAML
+      ProviderDetails: {MetadataFile: !Ref SamlMetadata, IDPInit: "true"}
+      AttributeMapping: {email: !Ref SamlEmailAttribute}
+  Client:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: GoogleIdp
+    Properties:
+      UserPoolId: !Ref Pool
+      ClientName: web
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email]
+      SupportedIdentityProviders: [GoogleWorkspace]
+      CallbackURLs: [!Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/"]
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      TokenValidityUnits: {IdToken: minutes, AccessToken: minutes}
+
+  # ---- web ----
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties: {Name: !Ref AWS::StackName, ProtocolType: HTTP}
+  Authorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Api
+      Name: cognito
+      AuthorizerType: JWT
+      IdentitySource: ["$request.header.Authorization"]
+      JwtConfiguration:
+        Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${Pool}"
+        Audience: [!Ref Client]
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Fn.Arn
+      PayloadFormatVersion: "2.0"
+  PageRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref Api, RouteKey: "GET /", Target: !Sub "integrations/${Integration}"}
+  ButtonRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref Api, RouteKey: "GET /op-save-button.js", Target: !Sub "integrations/${Integration}"}
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: "POST /api"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+      Target: !Sub "integrations/${Integration}"
+  AccessLog:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties: {RetentionInDays: 365}
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 20, ThrottlingRateLimit: 10}
+      AccessLogSettings:
+        DestinationArn: !GetAtt AccessLog.Arn
+        Format: '{"time":"$context.requestTime","ip":"$context.identity.sourceIp","route":"$context.routeKey","status":"$context.status","auth":"$context.authorizer.error","id":"$context.requestId"}'
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Fn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*"
+
+  # ---- data ----
+  Data:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}, {AttributeName: sk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}, {AttributeName: sk, KeyType: RANGE}]
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+  Audit:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      AttributeDefinitions: [{AttributeName: month, AttributeType: S}, {AttributeName: at, AttributeType: S}]
+      KeySchema: [{AttributeName: month, KeyType: HASH}, {AttributeName: at, KeyType: RANGE}]
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+  Settings:
+    # Fill this in from the Secrets Manager console. Do not edit SecretString here later:
+    # changing it in the template would overwrite what you typed in the console.
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Admin keys for Customer Credential Manager
+      SecretString: |
+        {
+          "smtp2go": {"api_key": ""},
+          "backblaze": {"key_id": "", "application_key": ""},
+          "gemini": {"project_id": "", "project_number": "", "service_account": "", "allowed_ips": []},
+          "openrouter": {"management_key": "", "monthly_limit_usd": 50},
+          "openai": {"admin_key": ""},
+          "xai": {"management_key": "", "team_id": ""},
+          "fireworks": {"api_key": "", "account_id": "", "user_id": ""}
+        }
+
+  # ---- limits on every AWS user this tool creates ----
+  Boundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: The most any customer IAM user made by the setup tool can ever do
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [s3:ListBucket, s3:GetBucketLocation, s3:ListBucketMultipartUploads, s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+            Resource: !Sub "arn:aws:s3:::${ResourcePrefix}-*"
+          - Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream, bedrock:ListFoundationModels, bedrock:ListInferenceProfiles, bedrock:CallWithBearerToken]
+            Resource: "*"
+          - !If
+            - HasSes
+            - Effect: Allow
+              Action: [ses:SendRawEmail, ses:SendEmail]
+              Resource: "*"
+              Condition: {StringLike: {"ses:FromAddress": !Sub "*@${SesFromDomain}"}}
+            - !Ref AWS::NoValue
+
+  # ---- function ----
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt FnLog.Arn}
+              - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query], Resource: !GetAtt Data.Arn}
+              - Sid: AuditAddAndReadOnly
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:Query]
+                Resource: !GetAtt Audit.Arn
+              - {Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref Settings}
+              - Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter, ssm:DeleteParameter]
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/customers/*"
+              - Effect: Allow
+                Action: [s3:CreateBucket, s3:PutBucketPublicAccessBlock]
+                Resource: !Sub "arn:aws:s3:::${ResourcePrefix}-*"
+              - Sid: OnlyUsersWithTheBoundary
+                Effect: Allow
+                Action: [iam:CreateUser, iam:PutUserPolicy]
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:user/customer-setup/*"
+                Condition: {StringEquals: {"iam:PermissionsBoundary": !Ref Boundary}}
+              - Effect: Allow
+                Action:
+                  - iam:TagUser
+                  - iam:CreateAccessKey
+                  - iam:ListAccessKeys
+                  - iam:DeleteAccessKey
+                  - iam:CreateServiceSpecificCredential
+                  - iam:ListServiceSpecificCredentials
+                  - iam:DeleteServiceSpecificCredential
+                  - iam:ListUserPolicies
+                  - iam:DeleteUserPolicy
+                  - iam:DeleteUser
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:user/customer-setup/*"
+  SelfInvoke:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: self-invoke
+      Roles: [!Ref Role]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt Fn.Arn}]
+  FnLog:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties: {RetentionInDays: 365}
+  Fn:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: app.handler
+      Code: ./src
+      Role: !GetAtt Role.Arn
+      Timeout: 240
+      MemorySize: 512
+      LoggingConfig: {LogGroup: !Ref FnLog}
+      Environment:
+        Variables:
+          ALLOWED_EMAILS: !Ref AllowedEmails
+          COGNITO_DOMAIN: !Sub "https://${PoolDomain}.auth.${AWS::Region}.amazoncognito.com"
+          CLIENT_ID: !Ref Client
+          IDP_NAME: GoogleWorkspace
+          DATA_TABLE: !Ref Data
+          AUDIT_TABLE: !Ref Audit
+          SETTINGS_SECRET: !Ref Settings
+          VAULT_PATH: !Sub "/${AWS::StackName}/customers"
+          RESOURCE_PREFIX: !Ref ResourcePrefix
+          SITE_NAME: !Ref SiteName
+          SES_FROM_DOMAIN: !Ref SesFromDomain
+          BOUNDARY_ARN: !Ref Boundary
+  NoRetries:   # a retry could create a second key
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties: {FunctionName: !Ref Fn, Qualifier: $LATEST, MaximumRetryAttempts: 0}
+
+Outputs:
+  SiteUrl: {Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/"}
+  SettingsSecret: {Value: !Ref Settings}
+  LambdaRoleName: {Value: !Ref Role}
+  GoogleAcsUrl: {Value: !Sub "https://${PoolDomain}.auth.${AWS::Region}.amazoncognito.com/saml2/idpresponse"}
+  GoogleEntityId: {Value: !Sub "urn:amazon:cognito:sp:${Pool}"}
+  GoogleStartUrl: {Value: !Sub "identity_provider=GoogleWorkspace&client_id=${Client}&redirect_uri=https%3A%2F%2F${Api}.execute-api.${AWS::Region}.amazonaws.com%2F&response_type=code&scope=openid+email"}

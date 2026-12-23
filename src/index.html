@@ -1,0 +1,266 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__SITE_NAME__</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f8;--card:#fff;--ink:#15191e;--dim:#5b6570;--line:#d9dee3;--go:#0b5d4e;--goink:#fff;--bad:#a52a1c;--ok:#0b6b3a;--wait:#855400}
+@media(prefers-color-scheme:dark){:root{--bg:#121518;--card:#1b1f24;--ink:#e8ebee;--dim:#9aa5b0;--line:#323941;--go:#5cc9b0;--goink:#08231d;--bad:#ff8f7f;--ok:#6dd49b;--wait:#e8b45a}}
+*{box-sizing:border-box}
+body{font:15px/1.5 system-ui,sans-serif;margin:0;background:var(--bg);color:var(--ink)}
+header{background:var(--card);border-bottom:1px solid var(--line)}
+.in{max-width:880px;margin:0 auto;padding:12px 16px}
+header .in{display:flex;gap:4px 18px;align-items:center;flex-wrap:wrap}
+header b{margin-right:6px}#who{margin-left:auto;color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+a{color:var(--go)}nav a{margin-right:14px;text-decoration:none}nav a.on{text-decoration:underline;text-underline-offset:5px}
+h1{font-size:22px;margin:18px 0 4px;overflow-wrap:anywhere}h2{font-size:15px;margin:28px 0 8px}
+.dim{color:var(--dim);font-size:13px}
+button{font:inherit;padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.go{background:var(--go);border-color:var(--go);color:var(--goink)}button.bad{color:var(--bad)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--go);outline-offset:2px}
+input,select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);width:100%;min-width:0}
+input[type=checkbox],input[type=radio]{width:auto;margin:0 8px 0 0}
+label{display:block;margin:12px 0}label.pick{margin:6px 0}
+fieldset{border:0;padding:0;margin:22px 0 0}legend{font-weight:600;padding:0}
+#msg:not(:empty){background:var(--card);border:1px solid var(--bad);color:var(--bad);border-radius:6px;padding:10px 14px;margin-top:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:8px 0}
+.row{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap}.row .grow{flex:1 1 200px;min-width:0}
+.card form{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.card form input{flex:1 1 200px}
+.active{color:var(--ok)}.failed{color:var(--bad)}.creating,.revoking{color:var(--wait)}
+.vals{display:grid;grid-template-columns:max-content 1fr auto;gap:6px 12px;align-items:center;margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+.vals code{overflow-wrap:anywhere;font-size:13px}.vals button{padding:3px 10px}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;background:var(--card);font-size:13px}
+td,th{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}td:first-child{white-space:nowrap}
+.op{grid-column:1/-1;min-height:32px;display:flex;align-items:center}
+[hidden]{display:none!important}
+@media(max-width:520px){.vals{grid-template-columns:1fr auto}.vals .k{grid-column:1/-1;margin-bottom:-6px}}
+</style>
+<!-- Stops the 1Password button fetching a font file that is not hosted here. -->
+<style data-description="onepassword-font-faces"></style></head><body>
+<header><div class="in"><b>__SITE_NAME__</b><nav id="nav" hidden><a href="#/">Customers</a><a href="#/new">Add customer</a><a href="#/events">Event log</a></nav><span id="who"></span></div></header>
+<div class="in"><div id="msg" role="alert"></div><main id="main"></main></div>
+<script nonce="__NONCE__">
+const DOMAIN = "__DOMAIN__", CLIENT_ID = "__CLIENT_ID__", IDP = "__IDP__", REDIRECT = location.origin + "/";
+let token = null, catalog = [], poll = null, routeId = 0;
+const $ = id => document.getElementById(id);
+const store = (k, v) => { try { v === null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch (e) {} };
+const load = k => { try { return sessionStorage.getItem(k); } catch (e) { return null; } };
+const msg = t => { $('msg').textContent = t || ''; };
+// Text always goes in as text, never as HTML.
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) k === 'class' ? n.className = v : k in n ? n[k] = v : n.setAttribute(k, v);
+  n.append(...kids.filter(x => x !== null && x !== undefined && x !== '')); return n;
+}
+const show = (...k) => $('main').replaceChildren(...k);
+const when = s => s ? new Date(s).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}) : '';
+
+// ---- sign-in ----
+const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const rnd = () => b64u(crypto.getRandomValues(new Uint8Array(32)));
+async function login() {
+  const v = rnd(), state = rnd();
+  store('pkce', v); store('state', state); store('back', location.hash);
+  if (load('pkce') !== v) { showLogin('This browser is blocking site storage, which sign-in needs.'); return; }
+  const c = b64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v)));
+  location.href = DOMAIN + '/oauth2/authorize?' + new URLSearchParams({response_type: 'code', client_id: CLIENT_ID,
+    redirect_uri: REDIRECT, scope: 'openid email', identity_provider: IDP, state, code_challenge_method: 'S256', code_challenge: c});
+}
+async function finishLogin(code) {
+  const body = new URLSearchParams({grant_type: 'authorization_code', client_id: CLIENT_ID, code, redirect_uri: REDIRECT, code_verifier: load('pkce')});
+  store('pkce', null); store('state', null);
+  const r = await fetch(DOMAIN + '/oauth2/token', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.id_token) { showLogin('Sign-in failed: ' + (d.error || r.status)); return; }
+  token = d.id_token; store('idt', token);
+}
+function showLogin(why) {
+  clearTimeout(poll); token = null; store('idt', null); $('nav').hidden = true; $('who').textContent = ''; msg(why);
+  show(el('p', {}, el('button', {class: 'go', onclick: login}, 'Sign in with Google Workspace')));
+}
+
+// ---- API ----
+async function api(action, extra) {
+  let r;
+  try {
+    r = await fetch('/api', {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token},
+      body: JSON.stringify({action, ...extra})});
+  } catch (e) { msg('Could not reach the server. Check your connection and try again.'); return null; }
+  if (r.status === 401) { showLogin('Your session ended. Sign in again.'); return null; }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { msg(d.error || d.message || 'Something went wrong'); return null; }
+  $('who').textContent = d.user; $('nav').hidden = false; return d;
+}
+
+// ---- pages ----
+async function listPage(id) {
+  const d = await api('list'); if (!d || id !== routeId) return; catalog = d.catalog;
+  show(el('h1', {}, 'Customers'), ...(d.customers.length ? d.customers.map(c =>
+    el('div', {class: 'card row'}, el('div', {class: 'grow'}, el('a', {href: '#/c/' + c.sk}, c.name), el('div', {class: 'dim'}, c.url)),
+      el('span', {class: 'dim'}, 'Added ' + when(c.created)))) :
+    [el('p', {}, 'No customers yet. ', el('a', {href: '#/new'}, 'Add the first one'))]));
+}
+
+async function newPage(id) {
+  const d = await api('list'); if (!d || id !== routeId) return; catalog = d.catalog;
+  const pick = (type, name, value, label, checked, disabled, note) => el('label', {class: 'pick'},
+    el('input', {type, name, value, checked: !!checked, disabled: !!disabled}), label, note ? el('span', {class: 'dim'}, ' ' + note) : '');
+  const choice = (group, title) => {
+    const opts = catalog.filter(p => p.group === group && p.auto);
+    const first = opts.find(p => !p.missing.length && p.tag === 'primary');
+    return el('fieldset', {}, el('legend', {}, title), ...opts.map(p => pick('radio', group, p.id,
+      `${p.label} (${p.tag === 'primary' ? 'default' : 'test'})`, p === first, p.missing.length, p.missing.length ? 'Not set up yet' : '')),
+      pick('radio', group, '', 'Skip for now', !first));
+  };
+  const btn = el('button', {class: 'go', type: 'submit'}, 'Add and create');
+  const f = el('form', {onsubmit: async e => {
+    e.preventDefault(); msg(''); btn.disabled = true;
+    const v = new FormData(f), picks = [v.get('email'), v.get('storage'), ...v.getAll('inference')].filter(Boolean);
+    const r = await api('add_customer', {name: v.get('name'), url: v.get('url'), install: v.get('install')});
+    if (!r) { btn.disabled = false; return; }
+    for (const p of picks) await api('create', {customer: r.customer.sk, provider: p});
+    location.hash = '#/c/' + r.customer.sk;
+  }},
+    el('label', {}, 'Customer name', el('input', {name: 'name', required: true, maxLength: 60, placeholder: 'Acme Corp'})),
+    el('label', {}, 'Customer URL', el('input', {name: 'url', required: true, maxLength: 80, placeholder: 'app.acme.com', autocapitalize: 'none', spellcheck: false})),
+    el('label', {}, 'Where it runs', el('select', {name: 'install'}, el('option', {value: 'fixed'}, 'Fixed location (Gemini key locked to your IPs)'),
+      el('option', {value: 'anywhere'}, 'Anywhere (no IP lock)'))),
+    choice('email', 'Email'), choice('storage', 'Backup storage'),
+    el('fieldset', {}, el('legend', {}, 'Inference keys'), ...catalog.filter(p => p.group === 'inference').map(p =>
+      pick('checkbox', 'inference', p.id, p.label, false, p.missing.length, p.missing.length ? 'Not set up yet' : ''))),
+    el('p', {class: 'dim'}, 'Google sign-in and hand-made keys are added on the next page.'), btn);
+  show(el('h1', {}, 'Add customer'), f);
+}
+
+// ---- Save in 1Password ----
+// 1Password's own button. It stays disabled until their browser extension finds it, so we only show it then.
+// Saved as a Login: the secret is the password, its ID is the username, everything else goes in the notes.
+const SECRET = ['password', 'api_key', 'secret_access_key', 'client_secret'], IDENT = ['username', 'access_key_id', 'client_id'];
+function opSave(c, p, values, clicked) {
+  const box = el('div', {class: 'op'}), note = el('span', {class: 'dim'}, 'Looking for 1Password…'); box.append(note);
+  (async () => {
+    let op; try { op = await import('/op-save-button.js'); } catch (e) { note.textContent = 'The 1Password button could not load. Use Copy instead.'; return; }
+    if (!box.isConnected) return;   // hidden again before the file arrived
+    const secret = SECRET.find(k => values[k]), ident = IDENT.find(k => values[k]);
+    const rest = Object.entries(values).filter(([k]) => k !== secret && k !== ident).map(([k, v]) => `- ${k.replaceAll('_', ' ')}: ${v}`);
+    const button = el('onepassword-save-button', {'data-onepassword-type': 'login', padding: 'none', lang: 'en',
+      'data-theme': matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light',
+      value: op.encodeOPSaveRequest({title: `${c.name} - ${p.label}`, notes: [`Customer: ${c.name} (${c.url})`, ...rest].join('\n'),
+        fields: [{autocomplete: 'username', value: ident ? values[ident] : c.url}, {autocomplete: 'current-password', value: values[secret]}]})});
+    button.style.display = 'none'; box.append(button);
+    const inner = button.shadowRoot.querySelector('button[data-onepassword-save-button]');
+    inner.addEventListener('click', clicked);
+    const check = () => { const on = !inner.disabled; button.style.display = on ? '' : 'none'; note.hidden = on; };
+    new MutationObserver(check).observe(inner, {attributes: true});
+    op.activateOPButton(); check();
+    setTimeout(() => { note.textContent = '1Password’s browser extension was not found on this page. Use Copy instead.'; }, 3000);
+  })();
+  return box;
+}
+
+const GROUPS = [['email', 'Email'], ['storage', 'Backup storage'], ['signin', 'Sign-in'], ['inference', 'Inference keys'], ['manual', 'Keys you create by hand']];
+const WORDS = {active: 'Ready', failed: 'Failed', creating: 'Creating…', revoking: 'Revoking…', revoked: 'Revoked'};
+
+async function customerPage(id, slug) {
+  if (!catalog.length) { const l = await api('list'); if (!l) return; catalog = l.catalog; }
+  const d = await api('get', {customer: slug}); if (!d || id !== routeId) return;
+  const c = d.customer, slots = {}, seen = {};
+  show(el('h1', {}, c.name), el('div', {class: 'dim'}, `${c.url} · ${c.install === 'fixed' ? 'Fixed location' : 'Runs anywhere'} · `,
+    el('a', {href: '#/events/' + slug}, 'Events for this customer')),
+    ...GROUPS.flatMap(([g, title]) => [el('h2', {}, title), ...catalog.filter(p => p.group === g).map(p => slots[p.id] = el('div', {class: 'card'}))]));
+
+  const draw = items => {   // redraw only cards that changed, so typing and shown keys survive polling
+    const by = Object.fromEntries(items.map(i => [i.provider, i]));
+    for (const p of catalog) {
+      const i = by[p.id] || {status: ''}, sig = JSON.stringify(i);
+      if (seen[p.id] !== sig) { seen[p.id] = sig; card(p, i); }
+    }
+    clearTimeout(poll);
+    if (items.some(i => i.status === 'creating' || i.status === 'revoking'))
+      poll = setTimeout(async () => { if (id !== routeId) return; const n = await api('get', {customer: slug}); if (n && id === routeId) draw(n.items); }, 3000);
+  };
+  const run = async (action, p, extra) => {
+    msg(''); const r = await api(action, {customer: slug, provider: p.id, ...extra});
+    if (id !== routeId) return; if (r) draw(r.items); else { const n = token && await api('get', {customer: slug}); if (n && id === routeId) draw(n.items); }
+    return r;
+  };
+
+  function card(p, i) {
+    const box = slots[p.id], busy = i.status === 'creating' || i.status === 'revoking', acts = [];
+    const info = [];
+    if (i.status) info.push(el('span', {class: i.status}, WORDS[i.status]));
+    if (i.status && !busy) info.push(` ${when(i.at)} by ${i.by}`);
+    if (i.expires && i.status === 'active') info.push(` · expires ${i.expires}`);
+    if (i.bucket && i.status === 'revoked') info.push(` · bucket ${i.bucket} and its files are still there`);
+    const form = () => {
+      const f = el('form', {onsubmit: async e => { e.preventDefault(); const b = f.querySelector('button'); b.disabled = true;
+        if (!await run('save', p, {values: Object.fromEntries(new FormData(f))})) b.disabled = false; }},
+        ...p.fields.map(n => el('input', {name: n, required: true, autocomplete: 'off', spellcheck: false,
+          type: n === 'client_id' ? 'text' : 'password', placeholder: n.replace('_', ' '), 'aria-label': `${p.label} ${n.replace('_', ' ')}`})),
+        el('button', {class: 'go'}, 'Save'));
+      return f;
+    };
+    if (i.status === 'active') acts.push(el('button', {onclick: async e => {
+      const b = e.target, old = box.querySelector('.vals'); if (old) { old.remove(); b.textContent = 'Show'; return; }
+      b.disabled = true; msg(''); const r = await api('reveal', {customer: slug, provider: p.id}); b.disabled = false; if (!r) return;
+      const v = el('div', {class: 'vals'}, ...Object.entries(r.values).flatMap(([k, x]) => [el('span', {class: 'dim k'}, k.replaceAll('_', ' ')), el('code', {}, x),
+        el('button', {'aria-label': 'Copy ' + k.replaceAll('_', ' '), onclick: async ev => { const t = ev.target; try { await navigator.clipboard.writeText(x); t.textContent = 'Copied'; } catch (er) { t.textContent = 'Select it'; } setTimeout(() => t.textContent = 'Copy', 1500); }}, 'Copy')]));
+      box.append(v); b.textContent = 'Hide'; v.append(opSave(c, p, r.values, () => api('to_1password', {customer: slug, provider: p.id}))); setTimeout(() => { if (v.isConnected) { v.remove(); b.textContent = 'Show'; } }, 120000);
+    }}, 'Show'));
+    if (p.auto && !busy && i.status !== 'active') acts.push(el('button', {class: 'go', disabled: p.missing.length > 0,
+      onclick: e => { e.target.disabled = true; run('create', p); }}, i.status === 'failed' ? 'Clean up and retry' : 'Create'));
+    if (i.status === 'active' || i.status === 'failed') acts.push(el('button', {class: 'bad', onclick: e => {
+      e.target.disabled = true; const again = () => { q.remove(); e.target.disabled = false; };
+      const q = el('form', {onsubmit: ev => { ev.preventDefault(); const typed = q.elements.confirm.value.trim(); q.remove(); run('revoke', p, {confirm: typed}).then(r => { if (!r) e.target.disabled = false; }); }},
+        el('div', {class: 'dim', style: 'flex-basis:100%'}, (p.auto ? 'This key stops working right away. Backups already stored are kept. ' :
+          'This removes the saved copy only. Delete the key in the provider’s console as well. ') + `Type ${c.url} to confirm.`),
+        el('input', {name: 'confirm', required: true, autocomplete: 'off', 'aria-label': 'Type the customer URL to confirm'}),
+        el('button', {class: 'bad'}, 'Revoke'), el('button', {type: 'button', onclick: again}, 'Cancel'));
+      box.append(q); q.elements.confirm.focus();
+    }}, 'Revoke'));
+    box.replaceChildren(el('div', {class: 'row'}, el('div', {class: 'grow'}, el('b', {}, p.label),
+      p.tag ? el('span', {class: 'dim'}, p.tag === 'primary' ? ' default' : ' test') : '', el('div', {class: 'dim'}, ...info),
+      i.error ? el('div', {class: 'failed'}, i.error) : '',
+      p.auto && p.missing.length && i.status !== 'active' ? el('div', {class: 'dim'}, 'Not set up yet. Missing: ' + p.missing.join(', ')) : ''), ...acts));
+    if (!p.auto && i.status !== 'active' && !busy) {
+      if (p.id === 'google_sso') box.append(el('div', {class: 'dim'}, 'In Google Cloud, create a Web application client named ',
+        el('b', {}, `${c.name} (${c.url})`), '. Add the redirect URLs from the customer’s app exactly as written.'));
+      if (p.hint) box.append(el('div', {class: 'dim'}, p.hint));
+      box.append(el('a', {href: p.link, target: '_blank', rel: 'noopener noreferrer'}, `Open ${p.label.split(' (')[0]} console`), form());
+    }
+  }
+  draw(d.items);
+}
+
+async function eventsPage(id, slug) {
+  const d = await api('events', {customer: slug || ''}); if (!d || id !== routeId) return;
+  const words = {sign_in: 'Signed in', access_denied: 'Access denied', add_customer: 'Add customer', create: 'Create', save: 'Save key', reveal: 'Show key', to_1password: 'Save in 1Password', revoke: 'Revoke'};
+  show(el('h1', {}, 'Event log'), el('p', {class: 'dim'}, slug ? `Only ${slug}. ` : 'Latest 200 events. ', slug ? el('a', {href: '#/events'}, 'Show all') : ''),
+    d.events.length ? el('div', {class: 'wrap'}, el('table', {}, el('thead', {}, el('tr', {}, ...['Time', 'Who', 'What', 'Customer', 'Result'].map(h => el('th', {}, h)))),
+      el('tbody', {}, ...d.events.map(e => el('tr', {}, el('td', {}, when(e.at.split('#')[0])), el('td', {}, e.user, el('div', {class: 'dim'}, e.ip)),
+        el('td', {}, (words[e.event] || e.event) + (e.provider ? ': ' + ((catalog.find(p => p.id === e.provider) || {}).label || e.provider) : '')), el('td', {}, e.customer),
+        el('td', {}, el('span', {class: {ok: 'active', requested: 'dim', clicked: 'dim'}[e.outcome] || 'failed'}, e.outcome), el('div', {class: 'dim'}, e.detail))))))) : el('p', {}, 'Nothing logged yet.'));
+}
+
+function route() {
+  if (!token) return;
+  clearTimeout(poll); msg(''); const id = ++routeId, [, a, b] = location.hash.split('/');
+  for (const x of $('nav').children) x.classList.toggle('on', x.hash === '#/' + (a === 'c' ? '' : a || ''));
+  a === 'new' ? newPage(id) : a === 'events' ? eventsPage(id, b) : a === 'c' && b ? customerPage(id, b) : listPage(id);
+}
+window.addEventListener('hashchange', route);
+
+(async function init() {
+  const q = new URLSearchParams(location.search), code = q.get('code');
+  if (code || q.get('error')) history.replaceState(null, '', '/');
+  if (q.get('error')) { showLogin('Sign-in failed: ' + (q.get('error_description') || q.get('error'))); return; }
+  // A code we did not ask for (the Google launcher tile sends one) is dropped and a normal sign-in
+  // starts instead. It is instant for the person, and nobody can sign you in as somebody else.
+  if (code && q.get('state') && q.get('state') === load('state')) {
+    await finishLogin(code); if (!token) return;
+    if (load('back')) history.replaceState(null, '', '/' + load('back'));   // return to the page they opened
+  }
+  token = token || (code ? null : load('idt'));
+  if (!token) { login(); return; }
+  route();
+})();
+</script></body></html>
