@@ -1,0 +1,3 @@
+* text=auto
+# Keeps the scripts runnable in CloudShell when committed from Windows.
+*.sh text eol=lf
